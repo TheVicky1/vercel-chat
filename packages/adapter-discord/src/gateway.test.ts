@@ -234,3 +234,183 @@ describe("Gateway client configuration", () => {
     await listenerPromise;
   });
 });
+
+describe("Gateway event forwarding retries", () => {
+  async function startForwarder() {
+    mockClientInstance.on.mockClear();
+    const logger = {
+      ...mockLogger,
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    const adapter = createDiscordAdapter({
+      botToken: "test-token",
+      publicKey: "a".repeat(64),
+      applicationId: "test-app-id",
+      logger,
+    });
+    await adapter.initialize(createMockChatInstance());
+
+    const controller = new AbortController();
+    let listenerPromise: Promise<unknown> | undefined;
+    await adapter.startGatewayListener(
+      {
+        waitUntil: (promise) => {
+          listenerPromise = promise as Promise<unknown>;
+        },
+      },
+      1000,
+      controller.signal,
+      "https://example.com/webhook"
+    );
+
+    const rawHandler = mockClientInstance.on.mock.calls.find(
+      ([event]) => event === "raw"
+    )?.[1] as (packet: { t: string; d: unknown }) => Promise<void>;
+
+    return {
+      rawHandler,
+      logger,
+      stop: async () => {
+        controller.abort();
+        await listenerPromise;
+      },
+    };
+  }
+
+  it("retries once when fetch throws a network error and succeeds on retry", async () => {
+    const networkError = new TypeError("fetch failed", {
+      cause: Object.assign(new Error("read ECONNRESET"), {
+        code: "ECONNRESET",
+      }),
+    });
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(networkError)
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rawHandler, logger, stop } = await startForwarder();
+    await rawHandler({
+      t: "MESSAGE_CREATE",
+      d: {
+        id: "m1",
+        channel_id: "c1",
+        content: "hello",
+        author: { bot: false },
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Retrying Gateway event forward after network error",
+      expect.objectContaining({
+        type: "GATEWAY_MESSAGE_CREATE",
+        messageId: "m1",
+        channelId: "c1",
+        causeCode: "ECONNRESET",
+        attempt: 1,
+      })
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+    await stop();
+  });
+
+  it("retries once when webhook responds with 5xx and succeeds on retry", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rawHandler, logger, stop } = await startForwarder();
+    await rawHandler({
+      t: "MESSAGE_CREATE",
+      d: {
+        id: "m2",
+        channel_id: "c2",
+        content: "hello",
+        author: { bot: false },
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Retrying Gateway event forward after server error",
+      expect.objectContaining({
+        type: "GATEWAY_MESSAGE_CREATE",
+        messageId: "m2",
+        channelId: "c2",
+        status: 502,
+        attempt: 1,
+      })
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+    await stop();
+  });
+
+  it("does not retry 4xx responses and logs messageId and channelId", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("unauthorized", { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rawHandler, logger, stop } = await startForwarder();
+    await rawHandler({
+      t: "MESSAGE_CREATE",
+      d: {
+        id: "m3",
+        channel_id: "c3",
+        content: "hello",
+        author: { bot: false },
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Failed to forward Gateway event",
+      expect.objectContaining({
+        type: "GATEWAY_MESSAGE_CREATE",
+        messageId: "m3",
+        channelId: "c3",
+        status: 401,
+      })
+    );
+    await stop();
+  });
+
+  it("logs messageId, channelId, and causeCode when all attempts throw", async () => {
+    const networkError = new TypeError("fetch failed", {
+      cause: Object.assign(new Error("read ECONNRESET"), {
+        code: "ECONNRESET",
+      }),
+    });
+    const fetchMock = vi.fn().mockRejectedValue(networkError);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rawHandler, logger, stop } = await startForwarder();
+    await rawHandler({
+      t: "MESSAGE_CREATE",
+      d: {
+        id: "m4",
+        channel_id: "c4",
+        content: "hello",
+        author: { bot: false },
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Error forwarding Gateway event",
+      expect.objectContaining({
+        type: "GATEWAY_MESSAGE_CREATE",
+        messageId: "m4",
+        channelId: "c4",
+        causeCode: "ECONNRESET",
+      })
+    );
+    await stop();
+  });
+});

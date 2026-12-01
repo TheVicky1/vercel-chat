@@ -2725,44 +2725,97 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
 
   /**
    * Forward a Gateway event to the webhook endpoint.
+   * Retries once on transient network errors or 5xx responses.
    */
   protected async forwardGatewayEvent(
     webhookUrl: string,
     event: DiscordForwardedEvent
   ): Promise<void> {
+    const logContext = getGatewayLogContext(event);
+    const maxAttempts = 2;
+    let botToken: string;
     try {
-      const botToken = await this.resolveBotToken();
-      this.logger.debug("Forwarding Gateway event to webhook", {
-        type: event.type,
-        webhookUrl,
+      botToken = await this.resolveBotToken();
+    } catch (error) {
+      const causeCode = getErrorCauseCode(error);
+      this.logger.error("Error forwarding Gateway event", {
+        ...logContext,
+        error: String(error),
+        ...(causeCode ? { causeCode } : {}),
       });
+      return;
+    }
 
-      const response = await fetch(webhookUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-discord-gateway-token": botToken,
-        },
-        body: JSON.stringify(event),
-      });
+    const body = JSON.stringify(event);
+    this.logger.debug("Forwarding Gateway event to webhook", {
+      type: event.type,
+      webhookUrl,
+    });
 
-      if (response.ok) {
-        this.logger.debug("Gateway event forwarded successfully", {
-          type: event.type,
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await fetch(webhookUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-discord-gateway-token": botToken,
+          },
+          body,
         });
-      } else {
+
+        if (response.ok) {
+          this.logger.debug("Gateway event forwarded successfully", {
+            type: event.type,
+          });
+          return;
+        }
+
         const errorText = await response.text();
+        if (
+          response.status >= 500 &&
+          response.status < 600 &&
+          attempt < maxAttempts
+        ) {
+          this.logger.warn(
+            "Retrying Gateway event forward after server error",
+            {
+              ...logContext,
+              status: response.status,
+              attempt,
+            }
+          );
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+
         this.logger.error("Failed to forward Gateway event", {
-          type: event.type,
+          ...logContext,
           status: response.status,
           error: errorText,
         });
+        return;
+      } catch (error) {
+        const causeCode = getErrorCauseCode(error);
+        if (attempt < maxAttempts) {
+          this.logger.warn(
+            "Retrying Gateway event forward after network error",
+            {
+              ...logContext,
+              error: String(error),
+              ...(causeCode ? { causeCode } : {}),
+              attempt,
+            }
+          );
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+
+        this.logger.error("Error forwarding Gateway event", {
+          ...logContext,
+          error: String(error),
+          ...(causeCode ? { causeCode } : {}),
+        });
       }
-    } catch (error) {
-      this.logger.error("Error forwarding Gateway event", {
-        type: event.type,
-        error: String(error),
-      });
     }
   }
 
@@ -3285,6 +3338,43 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
     const normalizedName = unicodeToName[emojiName] || emojiName;
     return getEmoji(normalizedName);
   }
+}
+
+function getGatewayLogContext(event: DiscordForwardedEvent): {
+  type: DiscordForwardedEvent["type"];
+  messageId?: string;
+  channelId?: string;
+} {
+  const data =
+    event.data !== null && typeof event.data === "object"
+      ? (event.data as Record<string, unknown>)
+      : undefined;
+  let messageId: string | undefined;
+  if (typeof data?.id === "string") {
+    messageId = data.id;
+  } else if (typeof data?.message_id === "string") {
+    messageId = data.message_id;
+  }
+  const channelId =
+    typeof data?.channel_id === "string" ? data.channel_id : undefined;
+  return {
+    type: event.type,
+    ...(messageId ? { messageId } : {}),
+    ...(channelId ? { channelId } : {}),
+  };
+}
+
+function getErrorCauseCode(error: unknown): string | undefined {
+  if (
+    error instanceof Error &&
+    error.cause !== null &&
+    typeof error.cause === "object" &&
+    "code" in error.cause &&
+    typeof error.cause.code === "string"
+  ) {
+    return error.cause.code;
+  }
+  return undefined;
 }
 
 /**
